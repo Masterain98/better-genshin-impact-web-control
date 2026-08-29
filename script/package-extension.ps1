@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     将扩展源码（manifest.json + src/）打包为
-    better-genshin-impact-web-control.zip，自动排除：
+    BetterGI-Web-Control_v0.1.6.zip，自动排除：
       - demo/             （Node 测试台，非扩展发布内容）
       - script/           （打包脚本自身）
       - .git/             （版本控制元数据）
@@ -45,12 +45,12 @@ if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 }
 
-$ZipName = 'better-genshin-impact-web-control.zip'
+$ZipName = 'BetterGI-Web-Control_v0.1.6.zip'
 $ZipPath = Join-Path $OutputDir $ZipName
 
 # 需要排除的项（相对仓库根目录）
-$ExcludeDirs = @('demo', 'script', '.git')
-$ExcludeFiles = @('*.code-workspace')
+$ExcludeDirs = @('demo', 'script', 'test', 'dist', 'out', '.git', '.codebuddy')
+$ExcludeFiles = @('*.code-workspace', 'package.json', 'package-lock.json')
 if (-not $IncludeDocs) {
     $ExcludeFiles += @('README.md', 'CONTRIBUTING.md')
 }
@@ -97,7 +97,8 @@ try {
     Compress-Archive -Path (Join-Path $tmpRoot '*') -DestinationPath $ZipPath -Force
     Write-Host "已打包扩展 -> $ZipPath"
     Write-Host ("包含条目数: " + (Get-ChildItem -Path $tmpRoot | Measure-Object).Count)
-    Write-Host "已排除: demo/, script/, .git/, *.code-workspace" + $(if (-not $IncludeDocs) { ", README.md, CONTRIBUTING.md" } else { " (含文档)" })
+    $docsStatus = if (-not $IncludeDocs) { ", README.md, CONTRIBUTING.md" } else { " (含文档)" }
+    Write-Host ("已排除: demo/, script/, test/, dist/, out/, .git/, .codebuddy/, *.code-workspace" + $docsStatus)
 }
 finally {
     if (Test-Path $tmpRoot) { Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }

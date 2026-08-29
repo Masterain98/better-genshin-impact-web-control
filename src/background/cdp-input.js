@@ -33,6 +33,8 @@ export class CdpInput {
     this.virtualCursor = null;
     /** 是否正在拖拽 */
     this.dragging = false;
+    this._activePermit = null;
+    this._exclusiveEnabled = false;
   }
 
   get target() { return { tabId: this.tabId }; }
@@ -82,7 +84,69 @@ export class CdpInput {
 
   async _send(method, params) {
     if (!this.attached) throw new Error('CDP not attached');
+    if (method.startsWith('Input.dispatch') && this._activePermit) {
+      await this._eval(`globalThis.__betterGIInputBridge?.permit(${JSON.stringify(this._activePermit)})`);
+    }
     return chrome.debugger.sendCommand(this.target, method, params || {});
+  }
+
+  async _eval(expression) {
+    const r = await this._send('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: false,
+    });
+    if (r?.exceptionDetails) throw new Error(r.exceptionDetails.text || 'Runtime.evaluate failed');
+    return r?.result?.value;
+  }
+
+  async configureExclusive(exclusiveEnabled, renewLease = false) {
+    this._exclusiveEnabled = !!exclusiveEnabled;
+    const result = await this._eval(
+      `globalThis.__betterGIInputBridge?.configure(${JSON.stringify({ exclusiveEnabled })})`,
+    );
+    if (renewLease && exclusiveEnabled) await this.renewExclusiveLease();
+    return result;
+  }
+
+  async renewExclusiveLease() {
+    return this._eval('globalThis.__betterGIInputBridge?.renewLease(3000)');
+  }
+
+  async clearExclusive() {
+    this._exclusiveEnabled = false;
+    return this._eval('globalThis.__betterGIInputBridge?.clear()');
+  }
+
+  async getExclusiveStatus() {
+    return this._eval('globalThis.__betterGIInputBridge?.status()');
+  }
+
+  async beginInputPermission(msg, vp) {
+    const buttonNumbers = { left: 0, middle: 1, right: 2, back: 3, forward: 4 };
+    const typeMap = {
+      key_event: msg.action === 'up' ? ['keyup'] : ['keydown', 'keypress', 'beforeinput'],
+      mouse_click: ['pointermove', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
+      mouse_down: ['pointermove', 'mousemove', 'pointerdown', 'mousedown'],
+      mouse_up: ['pointerup', 'mouseup', 'click'],
+      mouse_move_absolute: ['pointermove', 'mousemove'], mouse_move_relative: ['pointermove', 'mousemove'],
+      mouse_drag: ['pointermove', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
+      mouse_wheel: ['wheel'],
+    };
+    const permit = { sequence: msg.sequence, ttlMs: 250, types: typeMap[msg.type] || [] };
+    if (msg.physicalCode) permit.code = msg.physicalCode;
+    if (msg.button) permit.button = buttonNumbers[msg.button] ?? 0;
+    if (msg.x != null && msg.y != null && vp) {
+      const point = this._toCss(msg, vp);
+      permit.positions = [point, { x: point.x - vp.cssLeft, y: point.y - vp.cssTop }];
+    }
+    if (msg.deltaX != null) permit.deltaX = msg.deltaX;
+    if (msg.deltaY != null) permit.deltaY = msg.deltaY;
+    this._activePermit = permit;
+    await this._eval(`globalThis.__betterGIInputBridge?.permit(${JSON.stringify(permit)})`);
+  }
+
+  async endInputPermission(sequence) {
+    await this._eval(`globalThis.__betterGIInputBridge?.revoke(${JSON.stringify(sequence)})`);
+    if (this._activePermit?.sequence === sequence) this._activePermit = null;
   }
 
   // -------------------------------------------------------------------------
@@ -97,7 +161,6 @@ export class CdpInput {
 
     if (msg.action === 'down') {
       if (this.pressedKeys.has(code) && !msg.repeat) {
-        // 已按下且非显式重复：忽略（计划书 2.5）
         return;
       }
       this.pressedKeys.add(code);
@@ -186,38 +249,75 @@ export class CdpInput {
   // 拖拽（计划书 2.8）
   // -------------------------------------------------------------------------
 
-  /** @param {{button?:string,from:{x,y},to:{x,y},durationMs?:number,steps?:number}} msg */
+  /** @param {{button?:string,from:{x:number,y:number},to:{x:number,y:number},points?:Array<{x:number,y:number}>,durationMs?:number,steps?:number}} msg */
   async handleMouseDrag(msg, vp, isCancelled) {
     const btn = MouseButton[msg.button || 'left'] || MouseButton.left;
+    const isPoint = (point) => point && Number.isFinite(point.x) && Number.isFinite(point.y);
+    if (!isPoint(msg.from) || !isPoint(msg.to)) throw new Error('mouse_drag requires finite from/to coordinates');
+
+    const steps = msg.steps == null ? 20 : Number(msg.steps);
+    const totalMs = msg.durationMs == null ? 400 : Number(msg.durationMs);
+    if (!Number.isInteger(steps) || steps < 1 || steps > 60) throw new Error('mouse_drag steps must be an integer in [1,60]');
+    if (!Number.isFinite(totalMs) || totalMs < 0 || totalMs > 10000) throw new Error('mouse_drag durationMs must be in [0,10000]');
+    if (msg.points != null && (!Array.isArray(msg.points) || msg.points.length < 1 || msg.points.length > 60 || !msg.points.every(isPoint))) {
+      throw new Error('mouse_drag points must contain 1-60 finite coordinates');
+    }
+
+    const logicalPath = msg.points || Array.from({ length: steps }, (_, index) => {
+      const t = (index + 1) / steps;
+      return {
+        x: msg.from.x + (msg.to.x - msg.from.x) * t,
+        y: msg.from.y + (msg.to.y - msg.from.y) * t,
+      };
+    });
     const from = this._toCss(msg.from, vp);
-    const to = this._toCss(msg.to, vp);
-    const steps = Math.max(1, msg.steps || 20);
-    const totalMs = msg.durationMs || 400;
-    const stepDelay = totalMs / steps;
+    let lastCss = from;
+    let lastLogical = { x: msg.from.x, y: msg.from.y };
+    const stepDelay = totalMs / logicalPath.length;
+    let pressed = false;
+    let cancelled = false;
 
     this.dragging = true;
-    this.pressedButtons.add(btn.name);
     try {
       await this._send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, buttons: 0 });
+      this.virtualCursor = { ...from };
       await this._send('Input.dispatchMouseEvent', {
         type: 'mousePressed', x: from.x, y: from.y, button: btn.name, buttons: btn.mask, clickCount: 1,
       });
-      for (let i = 1; i <= steps; i++) {
-        if (isCancelled && isCancelled()) break; // 视口变化/中断则停止（计划书 2.8）
-        const t = i / steps;
-        const x = from.x + (to.x - from.x) * t;
-        const y = from.y + (to.y - from.y) * t;
-        await this._send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: btn.name, buttons: btn.mask });
-        this.virtualCursor = { x, y };
+      pressed = true;
+      this.pressedButtons.add(btn.name);
+      for (const logicalPoint of logicalPath) {
+        if (isCancelled && isCancelled()) {
+          cancelled = true;
+          break;
+        }
+        const cssPoint = this._toCss(logicalPoint, vp);
+        await this._send('Input.dispatchMouseEvent', {
+          type: 'mouseMoved', x: cssPoint.x, y: cssPoint.y, button: btn.name, buttons: btn.mask,
+        });
+        lastCss = cssPoint;
+        lastLogical = logicalPoint;
+        this.virtualCursor = { ...cssPoint };
         if (stepDelay > 0) await delay(stepDelay);
       }
-      await this._send('Input.dispatchMouseEvent', {
-        type: 'mouseReleased', x: to.x, y: to.y, button: btn.name, buttons: 0, clickCount: 1,
-      });
     } finally {
-      this.pressedButtons.delete(btn.name);
-      this.dragging = false;
+      try {
+        if (pressed) {
+          await this._send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased', x: lastCss.x, y: lastCss.y, button: btn.name, buttons: 0, clickCount: 1,
+          });
+        }
+      } finally {
+        this.pressedButtons.delete(btn.name);
+        this.dragging = false;
+      }
     }
+
+    return {
+      status: cancelled ? 'cancelled' : 'completed',
+      finalX: lastLogical.x,
+      finalY: lastLogical.y,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -236,28 +336,25 @@ export class CdpInput {
   }
 
   // -------------------------------------------------------------------------
-  // 相对鼠标 / 视角控制（计划书 2.10）—— 首期实验方案
-  // 通过虚拟光标 + mouseMoved 近似；真正的 Pointer Lock 相对量需后续研究。
+  // 相对鼠标 / 视角控制：仅使用 CDP 原生 mouseMoved，不修改页面焦点、
+  // 可见性、生命周期或 Pointer Lock。浏览器标签页失焦时不保证可用。
   // -------------------------------------------------------------------------
 
   async handleMouseMoveRelative(msg, vp, scaleX, scaleY) {
+    const dx = Number(msg.dx || 0) * (scaleX ?? 1);
+    const dy = Number(msg.dy || 0) * (scaleY ?? 1);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw new Error('relative mouse delta must be finite');
     if (!this.virtualCursor) {
-      // 初始化到游戏区域中心
       this.virtualCursor = {
         x: vp.cssLeft + vp.cssWidth / 2,
         y: vp.cssTop + vp.cssHeight / 2,
       };
     }
-    let nx = this.virtualCursor.x + (msg.dx || 0) * (scaleX ?? 1);
-    let ny = this.virtualCursor.y + (msg.dy || 0) * (scaleY ?? 1);
-    // 夹取在游戏区域内
-    nx = clamp(nx, vp.cssLeft, vp.cssLeft + vp.cssWidth);
-    ny = clamp(ny, vp.cssTop, vp.cssTop + vp.cssHeight);
-    this.virtualCursor = { x: nx, y: ny };
+    const x = clamp(this.virtualCursor.x + dx, vp.cssLeft, vp.cssLeft + vp.cssWidth);
+    const y = clamp(this.virtualCursor.y + dy, vp.cssTop, vp.cssTop + vp.cssHeight);
+    this.virtualCursor = { x, y };
     await this._send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved', x: nx, y: ny, buttons: this._buttonsMask(),
-      movementX: (msg.dx || 0) * (scaleX ?? 1),
-      movementY: (msg.dy || 0) * (scaleY ?? 1),
+      type: 'mouseMoved', x, y, buttons: this._buttonsMask(), movementX: dx, movementY: dy,
     });
   }
 
@@ -307,12 +404,7 @@ export class CdpInput {
 
   /** 通过 CDP Runtime.evaluate 在目标页执行表达式并取回值。 */
   async evaluate(expression) {
-    const r = await this._send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: false,
-    });
-    return r?.result?.value;
+    return this._eval(expression);
   }
 
   /**

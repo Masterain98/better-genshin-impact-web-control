@@ -14,7 +14,7 @@ export function defaultConfig() {
     // 本地桥接服务地址（仅回环）。
     host: '127.0.0.1',
     port: 51888,
-    // 一次性连接 Token；正式版应由 BetterGI 通过 Native Messaging 下发。
+    // 一次性连接 Token（验证令牌）。
     token: '',
 
     // 画面参数
@@ -33,6 +33,8 @@ export function defaultConfig() {
     heartbeatMs: 1000,      // 心跳间隔
     heartbeatMiss: 3,       // 连续失联判定
     autoReconnect: true,
+    // 连接就绪后阻止页面内的人工键鼠/触控；三秒租约保证异常退出自动解锁。
+    exclusiveControlEnabled: false,
 
     // 背压：帧通道 WebSocket bufferedAmount 超过该阈值则丢弃新帧
     sendBufferHighWaterMark: 512 * 1024,

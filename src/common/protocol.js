@@ -9,7 +9,7 @@
 export const PROTOCOL_VERSION = 1;
 
 /** 扩展版本（与 manifest 保持一致的语义版本）。 */
-export const EXTENSION_VERSION = '0.1.0';
+export const EXTENSION_VERSION = '0.1.6';
 
 /** 二进制帧头魔数 'BGIF' (0x42 0x47 0x49 0x46) 小端读取值。 */
 export const FRAME_MAGIC = 0x46494742;
@@ -79,6 +79,7 @@ export const MsgIn = Object.freeze({
   MOUSE_WHEEL: 'mouse_wheel',
   MOUSE_DOWN: 'mouse_down',
   MOUSE_UP: 'mouse_up',
+  CANCEL_INPUT: 'cancel_input',
   RELEASE_ALL: 'release_all',
   PING: 'ping',
   UPDATE_CONFIG: 'update_config',
@@ -101,6 +102,10 @@ export const CAPABILITIES = Object.freeze([
   'keyboard',
   'mouse_wheel',
   'relative_mouse',
+  'mouse_drag',
+  'input_ack_v2',
+  'input_cancel',
+  'exclusive_control_v1',
 ]);
 
 /** SW <-> Offscreen 内部消息（chrome.runtime）。 */
@@ -131,6 +136,7 @@ export const UiCmd = Object.freeze({
   RECALIBRATE: 'ui:recalibrate',
   EXPORT_DIAGNOSTICS: 'ui:exportDiagnostics',
   GET_LOGS: 'ui:getLogs',
+  SET_EXCLUSIVE_CONTROL: 'ui:setExclusiveControl',
 });
 export const ContentMsg = Object.freeze({
   VIEWPORT_REPORT: 'content:viewportReport',

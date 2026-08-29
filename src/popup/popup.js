@@ -31,6 +31,9 @@ function render(status) {
   $('bgi-conn').textContent = status.connected ? '已连接' : '未连接';
   $('tab').textContent = status.tabId != null ? ('#' + status.tabId) : '—';
   $('cdp').textContent = status.cdpAttached ? '已附加' : '未附加';
+  $('exclusive').textContent = status.exclusiveControlEnabled
+    ? `开启（${Math.ceil((status.exclusiveLeaseRemainingMs || 0) / 1000)}s）` : '关闭';
+  $('blocked').textContent = String(status.blockedInputCount || 0);
 
   const vp = status.viewport;
   $('viewport').textContent = vp
@@ -46,6 +49,8 @@ function render(status) {
   const connected = status.connected;
   $('btn-connect').disabled = connected;
   $('btn-recalibrate').disabled = !connected;
+  $('btn-exclusive').disabled = !connected;
+  $('btn-exclusive').textContent = status.exclusiveControlConfigured ? '关闭 BGI 独占控制' : '启用 BGI 独占控制';
   $('btn-release').disabled = !connected;
   $('btn-stop').disabled = !connected;
 }
@@ -66,6 +71,12 @@ $('btn-connect').addEventListener('click', async () => {
 });
 
 $('btn-recalibrate').addEventListener('click', async () => { await send(UiCmd.RECALIBRATE); refresh(); });
+$('btn-exclusive').addEventListener('click', async () => {
+  const status = await send(UiCmd.GET_STATUS);
+  const result = await send(UiCmd.SET_EXCLUSIVE_CONTROL, { enabled: !status?.exclusiveControlConfigured });
+  if (!result?.ok) $('error').textContent = result?.error || '切换独占控制失败';
+  refresh();
+});
 $('btn-release').addEventListener('click', async () => { await send(UiCmd.RELEASE_ALL); refresh(); });
 $('btn-stop').addEventListener('click', async () => { await send(UiCmd.STOP); refresh(); });
 

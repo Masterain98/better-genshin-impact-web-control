@@ -27,8 +27,8 @@
     <legend>本地桥接连接</legend>
     <div class="field"><label>Host</label><input id="host" type="text" /></div>
     <div class="field"><label>Port</label><input id="port" type="number" min="1" max="65535" /></div>
-    <div class="field"><label>Token（一次性令牌）</label><input id="token" type="text" placeholder="可留空（开发模式）" /></div>
-    <div class="hint">仅监听回环地址；Token 正式版由 BetterGI 通过 Native Messaging 下发。</div>
+    <div class="field"><label>Token 验证令牌</label><input id="token" type="text" maxlength="24" placeholder="可留空（开发模式）" /></div>
+    <div class="hint">与 BetterGI 内「Token 验证令牌」保持一致；留空表示不校验。</div>
   </fieldset>
 
   <fieldset>
@@ -55,6 +55,8 @@
     <div class="field"><label>帧超时 (ms)</label><input id="frameTimeoutMs" type="number" /></div>
     <div class="field"><label>心跳间隔 (ms)</label><input id="heartbeatMs" type="number" /></div>
     <div class="field"><label>自动重连</label><input id="autoReconnect" type="checkbox" /></div>
+    <div class="field"><label>连接 BetterGI 后禁止手动操作云原神页面</label><input id="exclusiveControlEnabled" type="checkbox" /></div>
+    <div class="hint">默认关闭。开启后仅拦截页面内输入；扩展断开或停止后最迟 3 秒自动恢复。</div>
   </fieldset>
 
   <div class="bar">

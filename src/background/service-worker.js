@@ -14,8 +14,9 @@ import {
   MsgIn, MsgOut, OffscreenCmd, OffscreenEvt, UiCmd, ContentMsg,
   generateSessionId,
 } from '../common/protocol.js';
-import { loadConfig, buildWsUrl } from '../common/config.js';
+import { loadConfig, saveConfig, buildWsUrl } from '../common/config.js';
 import { viewportGeometryChanged } from '../common/coordinate.js';
+import { buildInputStatus } from '../common/input-status.js';
 import { RingLogger } from '../common/logger.js';
 import { CdpInput } from './cdp-input.js';
 
@@ -36,7 +37,11 @@ const session = {
   cdp: null,
   /** @type {WebSocket|null} */
   ws: null,
+  /** 控制消息严格串行，保证 keyDown/keyUp 与 sequence 的实际执行顺序。 */
+  controlMessageChain: Promise.resolve(),
   lastInputSequence: -1,
+  activeInputSequences: new Set(),
+  cancelledInputSequences: new Set(),
   heartbeatTimer: null,
   viewportTimer: null,
   heartbeatMissed: 0,
@@ -44,6 +49,8 @@ const session = {
   captureStats: null,
   lastError: null,
   connecting: false,
+  exclusiveStatus: null,
+  exclusiveRefreshPending: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -54,6 +61,11 @@ function setState(next, reason) {
   if (session.state === next) return;
   log.info(`state: ${session.state} -> ${next}${reason ? ' (' + reason + ')' : ''}`);
   session.state = next;
+  if (session.cdp?.attached) {
+    const ready = INPUT_ALLOWED_STATES.has(next);
+    session.cdp.configureExclusive(ready && !!session.config?.exclusiveControlEnabled, ready)
+      .catch((e) => log.warn('exclusive control state update failed:', e?.message || e));
+  }
   broadcastStatus();
 }
 
@@ -87,6 +99,8 @@ async function connect() {
     session.tabId = tab.id;
     session.viewportRevision = 0;
     session.lastInputSequence = -1;
+    session.activeInputSequences.clear();
+    session.cancelledInputSequences.clear();
     session.lastFrameSequence = 0;
     session.lastError = null;
     setState(SessionState.CONNECTING, 'user connect');
@@ -151,6 +165,7 @@ function openControlWs() {
     } catch (e) {
       return reject(e);
     }
+    session.controlMessageChain = Promise.resolve();
     session.ws = ws;
 
     ws.onopen = () => {
@@ -174,7 +189,14 @@ function openControlWs() {
       if (msg.type === MsgIn.HELLO_ACK) {
         if (!settled) { settled = true; resolve(); }
       }
-      handleControlMessage(msg);
+      session.controlMessageChain = session.controlMessageChain
+        .then(async () => {
+          if (session.ws !== ws) return;
+          await handleControlMessage(msg);
+        })
+        .catch((e) => {
+          log.error('control message failed:', msg?.type, e?.message || e);
+        });
     };
 
     ws.onerror = (e) => {
@@ -213,8 +235,7 @@ async function onControlWsClosed() {
   stopViewportPolling();
   // WebSocket 断开 -> ReleaseAll，进入断开状态（计划书 1.9）
   if (session.state !== SessionState.DISCONNECTED && session.state !== SessionState.STOPPING) {
-    await safeReleaseAll('control ws closed');
-    setState(SessionState.DISCONNECTED, 'control ws closed');
+    await stop('control ws closed');
   }
 }
 
@@ -225,7 +246,7 @@ async function onControlWsClosed() {
 async function handleControlMessage(msg) {
   switch (msg.type) {
     case MsgIn.HELLO_ACK:
-      onHelloAck(msg);
+      await onHelloAck(msg);
       return;
     case MsgIn.PING:
       sendControl({ type: MsgOut.HEARTBEAT, sessionId: session.sessionId, pong: true });
@@ -246,6 +267,13 @@ async function handleControlMessage(msg) {
       await safeReleaseAll('release_all cmd');
       sendControl({ type: MsgOut.RELEASE_ALL_ACK, sessionId: session.sessionId });
       return;
+    case MsgIn.CANCEL_INPUT:
+      if ((!msg.sessionId || msg.sessionId === session.sessionId) &&
+          Number.isInteger(msg.targetSequence) && session.activeInputSequences.has(msg.targetSequence)) {
+        session.cancelledInputSequences.add(msg.targetSequence);
+        log.info('cancel input requested:', msg.targetSequence);
+      }
+      return;
     case MsgIn.SHUTDOWN_SESSION:
       await stop('shutdown_session');
       return;
@@ -255,7 +283,7 @@ async function handleControlMessage(msg) {
   }
 }
 
-function onHelloAck(msg) {
+async function onHelloAck(msg) {
   if (msg.accepted === false) {
     log.error('handshake rejected:', msg.error);
     session.lastError = 'handshake rejected: ' + (msg.error || '');
@@ -269,6 +297,11 @@ function onHelloAck(msg) {
   sendToOffscreen(OffscreenCmd.UPDATE_CONFIG, { config: session.config });
 
   setState(SessionState.INPUT_READY, 'hello_ack');
+  try {
+    await session.cdp?.configureExclusive(!!session.config.exclusiveControlEnabled, true);
+  } catch (e) {
+    log.warn('exclusive control initialization failed:', e?.message || e);
+  }
   startHeartbeat();
   startViewportPolling();
 }
@@ -299,15 +332,24 @@ const INPUT_TYPES = new Set([
 async function handleInputMessage(msg) {
   if (!INPUT_TYPES.has(msg.type)) return;
 
+  const acknowledge = (status, error = null, result = null) => {
+    const acknowledgement = buildInputStatus(
+      msg, session.sessionId, session.viewportRevision, status, error, result,
+    );
+    if (acknowledgement) sendControl(acknowledgement);
+  };
+
   // 会话隔离校验
   if (msg.sessionId && msg.sessionId !== session.sessionId) {
     log.warn('drop input: sessionId mismatch', msg.sessionId);
+    acknowledge('failed', 'session_id_mismatch');
     return;
   }
   // 序号防重放/防倒退
   if (typeof msg.sequence === 'number') {
     if (msg.sequence <= session.lastInputSequence) {
       log.warn('drop input: stale sequence', msg.sequence);
+      acknowledge('failed', 'stale_sequence');
       return;
     }
     session.lastInputSequence = msg.sequence;
@@ -315,22 +357,34 @@ async function handleInputMessage(msg) {
   // 视口版本校验（拖拽等要求匹配，计划书 2.8）
   if (typeof msg.viewportRevision === 'number' && msg.viewportRevision !== session.viewportRevision) {
     log.warn('drop input: viewportRevision mismatch', msg.viewportRevision, 'cur', session.viewportRevision);
-    sendControl({ type: MsgOut.SESSION_ERROR, sessionId: session.sessionId, error: 'viewport_revision_mismatch' });
+    acknowledge('failed', 'viewport_revision_mismatch');
+    sendControl({
+      type: MsgOut.SESSION_ERROR,
+      sessionId: session.sessionId,
+      error: 'viewport_revision_mismatch',
+      failedSequence: msg.sequence,
+      inputType: msg.type,
+    });
     return;
   }
   if (!inputAllowed()) {
     log.warn('drop input: state not ready', session.state, 'cdp', !!session.cdp?.attached);
+    acknowledge('failed', 'input_not_ready');
     return;
   }
   const isMouse = msg.type !== MsgIn.KEY_EVENT;
   if (isMouse && !mouseInputAllowed()) {
     log.warn('drop mouse input: viewport unavailable', JSON.stringify(session.viewport));
+    acknowledge('failed', 'viewport_unavailable');
     return;
   }
 
   const cdp = session.cdp;
   const vp = session.viewport;
+  if (msg.sequence != null) session.activeInputSequences.add(msg.sequence);
   try {
+    let result = null;
+    await cdp.beginInputPermission(msg, vp);
     switch (msg.type) {
       case MsgIn.KEY_EVENT: await cdp.handleKeyEvent(msg); break;
       case MsgIn.MOUSE_CLICK: await cdp.handleMouseClick(msg, vp); break;
@@ -339,19 +393,34 @@ async function handleInputMessage(msg) {
         await cdp.handleMouseMoveRelative(msg, vp, session.config.relativeMouseScaleX, session.config.relativeMouseScaleY);
         break;
       case MsgIn.MOUSE_DRAG:
-        await cdp.handleMouseDrag(msg, vp, () => msg.viewportRevision != null && msg.viewportRevision !== session.viewportRevision);
+        result = await cdp.handleMouseDrag(msg, vp, () =>
+          (msg.viewportRevision != null && msg.viewportRevision !== session.viewportRevision) ||
+          session.cancelledInputSequences.has(msg.sequence));
         break;
       case MsgIn.MOUSE_WHEEL: await cdp.handleMouseWheel(msg, vp); break;
       case MsgIn.MOUSE_DOWN: await cdp.handleMouseDown(msg, vp); break;
       case MsgIn.MOUSE_UP: await cdp.handleMouseUp(msg, vp); break;
     }
-    // 输入确认（可选）
-    if (msg.sequence != null) {
-      sendControl({ type: MsgOut.INPUT_STATUS, sessionId: session.sessionId, ackSequence: msg.sequence });
-    }
+    acknowledge(result?.status || 'completed', null, result);
   } catch (e) {
     log.error('input dispatch failed:', msg.type, e?.message || e);
-    sendControl({ type: MsgOut.SESSION_ERROR, sessionId: session.sessionId, error: 'input_failed', detail: String(e?.message || e) });
+    if (msg.type === MsgIn.MOUSE_DRAG) await safeReleaseAll('mouse_drag failed');
+    const detail = String(e?.message || e);
+    acknowledge('failed', detail);
+    sendControl({
+      type: MsgOut.SESSION_ERROR,
+      sessionId: session.sessionId,
+      error: 'input_failed',
+      detail,
+      failedSequence: msg.sequence,
+      inputType: msg.type,
+    });
+  } finally {
+    try { await cdp.endInputPermission(msg.sequence); } catch { /* target may have navigated */ }
+    if (msg.sequence != null) {
+      session.activeInputSequences.delete(msg.sequence);
+      session.cancelledInputSequences.delete(msg.sequence);
+    }
   }
 }
 
@@ -359,11 +428,27 @@ async function handleInputMessage(msg) {
 // 心跳（计划书 4.8）
 // ---------------------------------------------------------------------------
 
+function refreshExclusiveStatus(renewLease = false) {
+  if (!inputAllowed() || session.exclusiveRefreshPending) return;
+  session.exclusiveRefreshPending = true;
+  const refresh = renewLease && session.config.exclusiveControlEnabled
+    ? session.cdp.renewExclusiveLease()
+    : session.cdp.getExclusiveStatus();
+  refresh
+    .then((status) => {
+      session.exclusiveStatus = status || null;
+      broadcastStatus();
+    })
+    .catch((e) => log.warn('exclusive control refresh failed:', e?.message || e))
+    .finally(() => { session.exclusiveRefreshPending = false; });
+}
+
 function startHeartbeat() {
   stopHeartbeat();
   session.heartbeatMissed = 0;
   const interval = session.config.heartbeatMs || 1000;
   session.heartbeatTimer = setInterval(() => {
+    refreshExclusiveStatus(true);
     const snap = session.cdp?.snapshotPressed() || { pressedKeys: [], pressedButtons: [] };
     const ok = sendControl({
       type: MsgOut.HEARTBEAT,
@@ -373,6 +458,9 @@ function startHeartbeat() {
       lastFrameSequence: session.lastFrameSequence,
       pressedKeys: snap.pressedKeys,
       viewportRevision: session.viewportRevision,
+      exclusiveControlEnabled: !!session.exclusiveStatus?.exclusiveControlEnabled,
+      exclusiveLeaseRemainingMs: Math.round(session.exclusiveStatus?.exclusiveLeaseRemainingMs || 0),
+      blockedInputCount: session.exclusiveStatus?.blockedInputCount || 0,
     });
     if (!ok) {
       session.heartbeatMissed++;
@@ -511,6 +599,8 @@ async function stop(reason) {
 
   await safeReleaseAll(reason || 'stop');
 
+  try { await session.cdp?.clearExclusive(); } catch (e) { log.warn('clear exclusive control failed:', e?.message || e); }
+
   try { await session.cdp?.detach(); } catch (e) { log.warn(e?.message || e); }
   session.cdp = null;
 
@@ -526,6 +616,9 @@ async function stop(reason) {
   session.sessionId = null;
   session.viewport = null;
   session.captureStats = null;
+  session.activeInputSequences.clear();
+  session.cancelledInputSequences.clear();
+  session.exclusiveStatus = null;
   setState(SessionState.DISCONNECTED, reason);
 }
 
@@ -675,6 +768,15 @@ async function handleUiCommand(message, sendResponse) {
       case UiCmd.GET_LOGS:
         sendResponse({ ok: true, logs: log.dump() });
         break;
+      case UiCmd.SET_EXCLUSIVE_CONTROL: {
+        const enabled = !!message.enabled;
+        session.config = await saveConfig({ exclusiveControlEnabled: enabled });
+        const ready = inputAllowed();
+        session.exclusiveStatus = await session.cdp?.configureExclusive(ready && enabled, ready && enabled) || null;
+        broadcastStatus();
+        sendResponse({ ok: true, enabled });
+        break;
+      }
       case UiCmd.EXPORT_DIAGNOSTICS:
         sendResponse({ ok: true, diagnostics: buildDiagnostics() });
         break;
@@ -706,6 +808,11 @@ function getStatus() {
     pressed: snap,
     lastError: session.lastError,
     config: session.config ? { host: session.config.host, port: session.config.port, targetFps: session.config.targetFps } : null,
+    exclusiveControlConfigured: !!session.config?.exclusiveControlEnabled,
+    exclusiveControlEnabled: !!session.exclusiveStatus?.exclusiveControlEnabled,
+    exclusiveLeaseRemainingMs: Math.round(session.exclusiveStatus?.exclusiveLeaseRemainingMs || 0),
+    blockedInputCount: session.exclusiveStatus?.blockedInputCount || 0,
+    blockedByType: session.exclusiveStatus?.blockedByType || {},
   };
 }
 

@@ -18,6 +18,7 @@ function fill(cfg) {
   $('targetFps').value = String(cfg.targetFps ?? 15);
   $('codec').value = String(cfg.codec ?? 1);
   $('autoReconnect').checked = !!cfg.autoReconnect;
+  $('exclusiveControlEnabled').checked = !!cfg.exclusiveControlEnabled;
 }
 
 function collect() {
@@ -27,6 +28,9 @@ function collect() {
   cfg.targetFps = Number($('targetFps').value);
   cfg.codec = Number($('codec').value);
   cfg.autoReconnect = $('autoReconnect').checked;
+  cfg.exclusiveControlEnabled = $('exclusiveControlEnabled').checked;
+  // 兜底截断 Token，防止粘贴/脚本/旧配置绕过 maxlength
+  cfg.token = (cfg.token || '').slice(0, 24);
   return cfg;
 }
 
