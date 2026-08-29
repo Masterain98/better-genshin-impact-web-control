@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "BetterGI Web Cloud Bridge",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "BetterGI 与网页云原神之间的双向桥接：捕获标签页画面并通过 CDP 注入输入。",
   "icons": {
     "16": "public/icon16.png",
@@ -9,7 +9,7 @@
     "48": "public/icon48.png",
     "128": "public/icon128.png"
   },
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "125",
   "background": {
     "service_worker": "src/background/service-worker.js",
     "type": "module"
@@ -37,6 +37,13 @@
   },
   "options_page": "src/options/options.html",
   "content_scripts": [
+    {
+      "matches": ["https://ys.mihoyo.com/cloud/*", "https://ys.mihoyo.com/cloud"],
+      "js": ["src/content/foreground-relative-control.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
     {
       "matches": ["https://ys.mihoyo.com/cloud/*", "https://ys.mihoyo.com/cloud"],
       "js": ["src/content/exclusive-control.js"],

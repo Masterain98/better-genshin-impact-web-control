@@ -35,6 +35,11 @@ export class CdpInput {
     this.dragging = false;
     this._activePermit = null;
     this._exclusiveEnabled = false;
+    this._relativePulse = false;
+    this._contexts = new Map();
+    this._childSessions = new Set();
+    this._relativeShimSource = null;
+    this._exclusiveShimSource = null;
   }
 
   get target() { return { tabId: this.tabId }; }
@@ -63,12 +68,15 @@ export class CdpInput {
       }
     }
     this.attached = true;
+    await this._loadBridgeSources();
+    await this._enableTarget(null);
     this.log.info('CDP attached to tab', this.tabId);
   }
 
   async detach() {
     if (!this.attached) return;
     try {
+      await this.uninstallForegroundRelativeBridges();
       await this.releaseAll();
     } catch (e) {
       this.log.warn('releaseAll during detach failed:', e?.message || e);
@@ -79,23 +87,111 @@ export class CdpInput {
       this.log.warn('detach failed:', e?.message || e);
     }
     this.attached = false;
+    this._contexts.clear();
+    this._childSessions.clear();
     this.log.info('CDP detached from tab', this.tabId);
   }
 
-  async _send(method, params) {
-    if (!this.attached) throw new Error('CDP not attached');
-    if (method.startsWith('Input.dispatch') && this._activePermit) {
-      await this._eval(`globalThis.__betterGIInputBridge?.permit(${JSON.stringify(this._activePermit)})`);
-    }
-    return chrome.debugger.sendCommand(this.target, method, params || {});
+  _target(sessionId = null) {
+    return sessionId ? { tabId: this.tabId, sessionId } : this.target;
   }
 
-  async _eval(expression) {
-    const r = await this._send('Runtime.evaluate', {
-      expression, returnByValue: true, awaitPromise: false,
-    });
+  async _send(method, params, sessionId = null) {
+    if (!this.attached) throw new Error('CDP not attached');
+    if (method.startsWith('Input.dispatch') && this._activePermit && !sessionId) {
+      await this._eval(`globalThis.__betterGIInputBridge?.permit(${JSON.stringify(this._activePermit)})`);
+    }
+    return chrome.debugger.sendCommand(this._target(sessionId), method, params || {});
+  }
+
+  async _eval(expression, target = null) {
+    const params = { expression, returnByValue: true, awaitPromise: false };
+    if (target?.contextId != null) params.contextId = target.contextId;
+    const r = await this._send('Runtime.evaluate', params, target?.sessionId || null);
     if (r?.exceptionDetails) throw new Error(r.exceptionDetails.text || 'Runtime.evaluate failed');
     return r?.result?.value;
+  }
+
+  async _loadBridgeSources() {
+    if (!this._relativeShimSource) {
+      this._relativeShimSource = await fetch(
+        chrome.runtime.getURL('src/content/foreground-relative-control.js'),
+      ).then((response) => response.text());
+    }
+    if (!this._exclusiveShimSource) {
+      this._exclusiveShimSource = await fetch(
+        chrome.runtime.getURL('src/content/exclusive-control.js'),
+      ).then((response) => response.text());
+    }
+  }
+
+  async _enableTarget(sessionId) {
+    await this._send('Runtime.enable', {}, sessionId);
+    await this._send('Page.enable', {}, sessionId);
+    await this._send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+      filter: [{ type: 'iframe', exclude: false }],
+    }, sessionId);
+    if (this._relativeShimSource) {
+      await this._send('Page.addScriptToEvaluateOnNewDocument', {
+        source: this._relativeShimSource,
+      }, sessionId);
+      await this._eval(this._relativeShimSource, { sessionId });
+    }
+    if (this._exclusiveShimSource) {
+      await this._send('Page.addScriptToEvaluateOnNewDocument', {
+        source: this._exclusiveShimSource,
+      }, sessionId);
+      await this._eval(this._exclusiveShimSource, { sessionId });
+    }
+  }
+
+  async handleDebuggerEvent(source, method, params) {
+    if (!this.attached || source.tabId !== this.tabId) return;
+    const sourceSessionId = source.sessionId || null;
+    if (method === 'Target.attachedToTarget' && params?.sessionId) {
+      const childSessionId = params.sessionId;
+      this._childSessions.add(childSessionId);
+      try { await this._enableTarget(childSessionId); }
+      catch (error) { this.log.warn('enable child frame failed:', error?.message || error); }
+      return;
+    }
+    if (method === 'Target.detachedFromTarget' && params?.sessionId) {
+      this._childSessions.delete(params.sessionId);
+      for (const [key, value] of this._contexts) {
+        if (value.sessionId === params.sessionId) this._contexts.delete(key);
+      }
+      return;
+    }
+    if (method === 'Runtime.executionContextsCleared') {
+      for (const [key, value] of this._contexts) {
+        if ((value.sessionId || null) === sourceSessionId) this._contexts.delete(key);
+      }
+      return;
+    }
+    if (method === 'Runtime.executionContextDestroyed' && params?.executionContextId != null) {
+      this._contexts.delete(`${sourceSessionId || 'root'}:${params.executionContextId}`);
+      return;
+    }
+    if (method !== 'Runtime.executionContextCreated' || !params?.context) return;
+    const context = params.context;
+    if (context.auxData?.isDefault === false) return;
+    const item = {
+      sessionId: sourceSessionId,
+      contextId: context.id,
+      frameId: context.auxData?.frameId || (sourceSessionId ? 'child' : 'top'),
+      isDefault: context.auxData?.isDefault !== false,
+    };
+    this._contexts.set(`${sourceSessionId || 'root'}:${context.id}`, item);
+    try {
+      await this._loadBridgeSources();
+      await this._eval(this._relativeShimSource, item);
+      await this._eval(this._exclusiveShimSource, item);
+    } catch (error) {
+      this.log.warn('install frame input bridge failed:', error?.message || error);
+    }
   }
 
   async configureExclusive(exclusiveEnabled, renewLease = false) {
@@ -336,26 +432,181 @@ export class CdpInput {
   }
 
   // -------------------------------------------------------------------------
-  // 相对鼠标 / 视角控制：仅使用 CDP 原生 mouseMoved，不修改页面焦点、
-  // 可见性、生命周期或 Pointer Lock。浏览器标签页失焦时不保证可用。
+  // 相对鼠标 / 视角控制：仅支持真实前台页面。绝对虚拟光标与视角锚点
+  // 完全分离，使用可信 CDP 微脉冲触发事件，由目标 frame 的最小 shim
+  // 暂时提供精确 movementX/Y，并确认游戏目标确实观察到该事件。
   // -------------------------------------------------------------------------
+
+  async _foregroundStatus() {
+    const tab = await chrome.tabs.get(this.tabId);
+    const browserWindow = await chrome.windows.get(tab.windowId);
+    return {
+      tabActive: !!tab.active,
+      windowFocused: !!browserWindow.focused,
+      foreground: !!tab.active && !!browserWindow.focused,
+    };
+  }
+
+  _relativeTargets() {
+    const targets = Array.from(this._contexts.values()).filter((item) => item.isDefault);
+    if (!targets.some((item) => item.sessionId == null && item.frameId === 'top')) {
+      targets.push({ sessionId: null, contextId: null, frameId: 'top', isDefault: true });
+    }
+    return targets;
+  }
+
+  async _selectRelativeTarget() {
+    const candidates = [];
+    for (const target of this._relativeTargets()) {
+      try {
+        const status = await this._eval('globalThis.__betterGIForegroundRelativeBridge?.status()', target);
+        if (status?.ready) candidates.push({ ...target, ...status });
+      } catch {
+        // The frame may have navigated between context enumeration and evaluation.
+      }
+    }
+    candidates.sort((left, right) =>
+      (right.inputScore || 0) - (left.inputScore || 0) ||
+      (right.area || 0) - (left.area || 0));
+    return candidates[0] || null;
+  }
+
+  async _frameOwnerOffset(frameId) {
+    if (!frameId || frameId === 'top') return null;
+    try {
+      const owner = await this._send('DOM.getFrameOwner', { frameId });
+      const model = await this._send('DOM.getBoxModel', { backendNodeId: owner.backendNodeId });
+      const quad = model?.model?.border || model?.model?.content;
+      if (!Array.isArray(quad) || quad.length < 8) return null;
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      return { x: Math.min(...xs), y: Math.min(...ys) };
+    } catch {
+      return null;
+    }
+  }
+
+  async _dispatchAnchor(target, armed) {
+    if (target.sessionId) return { x: armed.anchorX, y: armed.anchorY };
+    if (target.frameId === 'top') return { x: armed.anchorX, y: armed.anchorY };
+    if (Number.isFinite(armed.topOffsetX) && Number.isFinite(armed.topOffsetY)) {
+      return { x: armed.anchorX + armed.topOffsetX, y: armed.anchorY + armed.topOffsetY };
+    }
+    const offset = await this._frameOwnerOffset(target.frameId);
+    if (!offset) throw inputError('relative_context_navigated', { targetFrameId: target.frameId });
+    return { x: armed.anchorX + offset.x, y: armed.anchorY + offset.y };
+  }
 
   async handleMouseMoveRelative(msg, vp, scaleX, scaleY) {
     const dx = Number(msg.dx || 0) * (scaleX ?? 1);
     const dy = Number(msg.dy || 0) * (scaleY ?? 1);
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw new Error('relative mouse delta must be finite');
-    if (!this.virtualCursor) {
-      this.virtualCursor = {
-        x: vp.cssLeft + vp.cssWidth / 2,
-        y: vp.cssTop + vp.cssHeight / 2,
-      };
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.abs(dx) > 4096 || Math.abs(dy) > 4096) {
+      throw inputError('relative_delta_invalid', { requestedDeltaX: dx, requestedDeltaY: dy });
     }
-    const x = clamp(this.virtualCursor.x + dx, vp.cssLeft, vp.cssLeft + vp.cssWidth);
-    const y = clamp(this.virtualCursor.y + dy, vp.cssTop, vp.cssTop + vp.cssHeight);
-    this.virtualCursor = { x, y };
-    await this._send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved', x, y, buttons: this._buttonsMask(), movementX: dx, movementY: dy,
+
+    const foreground = await this._foregroundStatus();
+    if (!foreground.foreground) throw inputError('foreground_required', foreground);
+
+    const target = await this._selectRelativeTarget();
+    if (!target) throw inputError('relative_target_unavailable', foreground);
+    const diagnostics = {
+      deliveryMode: 'trusted_cdp_foreground_shim',
+      targetFrameId: target.frameId,
+      targetSource: target.targetSource,
+      documentFocused: target.documentFocused,
+      visibilityState: target.visibilityState,
+      pointerLocked: target.pointerLocked,
+      requestedDeltaX: dx,
+      requestedDeltaY: dy,
+      ...foreground,
+    };
+    if (target.visibilityState !== 'visible') throw inputError('foreground_required', diagnostics);
+
+    let armed;
+    try {
+      armed = await this._eval(
+        `globalThis.__betterGIForegroundRelativeBridge?.arm(${JSON.stringify(msg.sequence)},${JSON.stringify(dx)},${JSON.stringify(dy)})`,
+        target,
+      );
+    } catch {
+      throw inputError('relative_context_navigated', diagnostics);
+    }
+    if (!armed || !Number.isFinite(armed.anchorX) || !Number.isFinite(armed.anchorY)) {
+      throw inputError('relative_target_unavailable', diagnostics);
+    }
+
+    const anchor = await this._dispatchAnchor(target, armed);
+    const pulseX = Math.min(8, Math.max(1, (armed.targetWidth || 200) / 20));
+    const pulseY = Math.min(4, Math.max(1, (armed.targetHeight || 100) / 40));
+    this._relativePulse = !this._relativePulse;
+    const physicalX = anchor.x + (this._relativePulse ? pulseX : -pulseX);
+    const physicalY = anchor.y + (this._relativePulse ? pulseY : -pulseY);
+    Object.assign(diagnostics, {
+      anchorX: physicalX,
+      anchorY: physicalY,
+      targetSource: armed.targetSource || diagnostics.targetSource,
+      targetTag: armed.targetTag,
     });
+
+    const relativePermit = { sequence: msg.sequence, ttlMs: 250, types: ['pointermove', 'mousemove'] };
+    let observed = null;
+    try {
+      await this._eval(
+        `globalThis.__betterGIInputBridge?.configure(${JSON.stringify({ exclusiveEnabled: this._exclusiveEnabled })})`,
+        target,
+      );
+      if (this._exclusiveEnabled) {
+        await this._eval('globalThis.__betterGIInputBridge?.renewLease(3000)', target);
+        await this._eval(`globalThis.__betterGIInputBridge?.permit(${JSON.stringify(relativePermit)})`, target);
+      }
+      const began = await this._eval(
+        `globalThis.__betterGIForegroundRelativeBridge?.begin(${JSON.stringify(msg.sequence)})`,
+        target,
+      );
+      if (!began) throw inputError('relative_context_navigated', diagnostics);
+      await this._send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved', x: physicalX, y: physicalY, buttons: this._buttonsMask(),
+      }, target.sessionId);
+      await this._eval(
+        `globalThis.__betterGIForegroundRelativeBridge?.end(${JSON.stringify(msg.sequence)})`,
+        target,
+      );
+      observed = await this._eval(
+        `globalThis.__betterGIForegroundRelativeBridge?.finish(${JSON.stringify(msg.sequence)})`,
+        target,
+      );
+    } catch (error) {
+      if (error?.code) throw error;
+      throw inputError('relative_context_navigated', diagnostics);
+    } finally {
+      try { await this._eval(`globalThis.__betterGIInputBridge?.revoke(${JSON.stringify(msg.sequence)})`, target); }
+      catch { /* frame may have navigated */ }
+      try { await this._eval('globalThis.__betterGIForegroundRelativeBridge?.clear()', target); }
+      catch { /* frame may have navigated */ }
+    }
+
+    Object.assign(diagnostics, {
+      observedDeltaX: observed?.observedDeltaX,
+      observedDeltaY: observed?.observedDeltaY,
+      observedTrusted: observed?.observedTrusted,
+      documentFocused: observed?.documentFocused ?? diagnostics.documentFocused,
+      visibilityState: observed?.visibilityState ?? diagnostics.visibilityState,
+      pointerLocked: observed?.pointerLocked ?? diagnostics.pointerLocked,
+    });
+    if (!observed?.observed || !observed?.targetObserved || !observed?.observedTrusted) {
+      throw inputError('relative_event_not_observed', diagnostics);
+    }
+    if (observed.observedDeltaX !== dx || observed.observedDeltaY !== dy) {
+      throw inputError('relative_delta_mismatch', diagnostics);
+    }
+    return diagnostics;
+  }
+
+  async uninstallForegroundRelativeBridges() {
+    for (const target of this._relativeTargets()) {
+      try { await this._eval('globalThis.__betterGIForegroundRelativeBridge?.uninstall()', target); }
+      catch { /* stale context */ }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -472,3 +723,10 @@ export class CdpInput {
 
 function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+function inputError(code, diagnostics = null) {
+  const error = new Error(code);
+  error.code = code;
+  error.diagnostics = diagnostics;
+  return error;
+}

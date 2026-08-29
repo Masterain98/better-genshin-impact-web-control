@@ -16,6 +16,9 @@ let ws = null;
 let frameCount = 0;
 let lastImageBitmap = null;
 const pressedButtonsUi = new Set();
+let continuousTurnTimer = null;
+let continuousTurnDelta = 0;
+let acknowledgedTurnTotal = 0;
 
 // ---------------------------------------------------------------------------
 // WebSocket 连接（自动重连）
@@ -73,7 +76,16 @@ function onServerJson(msg) {
 
 function onExtMessage(p) {
   if (!p) return;
-  if (p.type === 'capture_status') {
+  if (p.type === 'input_status' && p.inputType === 'mouse_move_relative') {
+    $('turn-delta').textContent = `${p.requestedDeltaX ?? '—'},${p.requestedDeltaY ?? '—'} / ${p.observedDeltaX ?? '—'},${p.observedDeltaY ?? '—'}`;
+    $('turn-target').textContent = `${p.targetFrameId ?? '—'} / ${p.targetSource ?? '—'}`;
+    if (p.status === 'completed' && Number.isFinite(p.observedDeltaX)) {
+      acknowledgedTurnTotal += p.observedDeltaX;
+    }
+    $('turn-total').textContent = `${p.observedTrusted === true ? 'trusted' : 'not-confirmed'} / ${Math.round(acknowledgedTurnTotal)}`;
+    logLine(p.status === 'completed' ? 'info' : 'err',
+      `relative ${p.status} seq=${p.ackSequence} requested=${p.requestedDeltaX},${p.requestedDeltaY} observed=${p.observedDeltaX},${p.observedDeltaY} frame=${p.targetFrameId} error=${p.error || ''}`);
+  } else if (p.type === 'capture_status') {
     if (p.viewportRevision != null) $('m-rev').textContent = p.viewportRevision;
   } else if (p.type === 'viewport_changed') {
     $('m-rev').textContent = p.viewportRevision;
@@ -280,11 +292,34 @@ document.addEventListener('pointerlockchange', () => {
 
 function btnName(b) { return b === 2 ? 'right' : b === 1 ? 'middle' : 'left'; }
 
+function stopContinuousTurn() {
+  if (continuousTurnTimer) clearInterval(continuousTurnTimer);
+  continuousTurnTimer = null;
+  continuousTurnDelta = 0;
+}
+
+function startContinuousTurn(deltaX) {
+  stopContinuousTurn();
+  continuousTurnDelta = deltaX;
+  continuousTurnTimer = setInterval(() => {
+    send({ type: 'mouse_move_relative', dx: continuousTurnDelta, dy: 0 });
+  }, 100);
+  logLine('in', `开始连续视角诊断 dx=${deltaX}`);
+}
+
+$('turn-left').addEventListener('click', () => startContinuousTurn(-120));
+$('turn-right').addEventListener('click', () => startContinuousTurn(120));
+$('turn-stop').addEventListener('click', () => {
+  stopContinuousTurn();
+  logLine('in', '停止连续视角诊断');
+});
+
 // ---------------------------------------------------------------------------
 // 会话操作
 // ---------------------------------------------------------------------------
 
 $('btn-release').addEventListener('click', () => {
+  stopContinuousTurn();
   send({ type: 'release_all' });
   kbdPressed.clear();
   document.querySelectorAll('button.active').forEach((b) => b.classList.remove('active'));

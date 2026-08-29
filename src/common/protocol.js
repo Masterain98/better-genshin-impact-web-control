@@ -9,7 +9,7 @@
 export const PROTOCOL_VERSION = 1;
 
 /** 扩展版本（与 manifest 保持一致的语义版本）。 */
-export const EXTENSION_VERSION = '0.1.6';
+export const EXTENSION_VERSION = '0.1.7';
 
 /** 二进制帧头魔数 'BGIF' (0x42 0x47 0x49 0x46) 小端读取值。 */
 export const FRAME_MAGIC = 0x46494742;
@@ -102,6 +102,7 @@ export const CAPABILITIES = Object.freeze([
   'keyboard',
   'mouse_wheel',
   'relative_mouse',
+  'foreground_relative_input_v1',
   'mouse_drag',
   'input_ack_v2',
   'input_cancel',

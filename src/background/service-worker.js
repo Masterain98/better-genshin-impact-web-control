@@ -390,7 +390,9 @@ async function handleInputMessage(msg) {
       case MsgIn.MOUSE_CLICK: await cdp.handleMouseClick(msg, vp); break;
       case MsgIn.MOUSE_MOVE_ABSOLUTE: await cdp.handleMouseMoveAbsolute(msg, vp); break;
       case MsgIn.MOUSE_MOVE_RELATIVE:
-        await cdp.handleMouseMoveRelative(msg, vp, session.config.relativeMouseScaleX, session.config.relativeMouseScaleY);
+        result = await cdp.handleMouseMoveRelative(
+          msg, vp, session.config.relativeMouseScaleX, session.config.relativeMouseScaleY,
+        );
         break;
       case MsgIn.MOUSE_DRAG:
         result = await cdp.handleMouseDrag(msg, vp, () =>
@@ -405,8 +407,8 @@ async function handleInputMessage(msg) {
   } catch (e) {
     log.error('input dispatch failed:', msg.type, e?.message || e);
     if (msg.type === MsgIn.MOUSE_DRAG) await safeReleaseAll('mouse_drag failed');
-    const detail = String(e?.message || e);
-    acknowledge('failed', detail);
+    const detail = String(e?.code || e?.message || e);
+    acknowledge('failed', detail, e?.diagnostics || null);
     sendControl({
       type: MsgOut.SESSION_ERROR,
       sessionId: session.sessionId,
@@ -675,6 +677,12 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     // DevTools 抢占等导致 detach：立即停止输入（计划书 1.9 / 2.3.2）
     stop('debugger detached: ' + reason);
   }
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (source.tabId !== session.tabId || !session.cdp) return;
+  session.cdp.handleDebuggerEvent(source, method, params)
+    .catch((error) => log.warn('debugger event handling failed:', method, error?.message || error));
 });
 
 // ---------------------------------------------------------------------------

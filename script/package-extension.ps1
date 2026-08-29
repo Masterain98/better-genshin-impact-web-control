@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     将扩展源码（manifest.json + src/）打包为
-    BetterGI-Web-Control_v0.1.6.zip，自动排除：
+    BetterGI-Web-Control_v0.1.7.zip，自动排除：
       - demo/             （Node 测试台，非扩展发布内容）
       - script/           （打包脚本自身）
       - .git/             （版本控制元数据）
@@ -45,7 +45,7 @@ if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 }
 
-$ZipName = 'BetterGI-Web-Control_v0.1.6.zip'
+$ZipName = 'BetterGI-Web-Control_v0.1.7.zip'
 $ZipPath = Join-Path $OutputDir $ZipName
 
 # 需要排除的项（相对仓库根目录）

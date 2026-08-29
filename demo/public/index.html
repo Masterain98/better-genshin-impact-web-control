@@ -65,6 +65,20 @@
       </div>
 
       <div class="group">
+        <h2>连续视角诊断</h2>
+        <div class="keys">
+          <button id="turn-left">持续向左</button>
+          <button id="turn-right">持续向右</button>
+          <button id="turn-stop" class="warn">停止</button>
+        </div>
+        <p class="hint mono">
+          requested/observed: <b id="turn-delta">—</b><br />
+          frame/target: <b id="turn-target">—</b><br />
+          trusted/累计视角量: <b id="turn-total">—</b>
+        </p>
+      </div>
+
+      <div class="group">
         <h2>会话</h2>
         <button id="btn-release" class="warn">ReleaseAll（释放所有按键）</button>
         <button id="btn-clearlog" class="secondary">清空日志</button>

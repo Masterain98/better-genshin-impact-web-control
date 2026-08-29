@@ -23,6 +23,53 @@ function createInput() {
   return { input, events };
 }
 
+function createRelativeInput(overrides = {}) {
+  const created = createInput();
+  const { input } = created;
+  input._foregroundStatus = async () => ({ tabActive: true, windowFocused: true, foreground: true });
+  input._selectRelativeTarget = async () => ({
+    sessionId: null,
+    contextId: 7,
+    frameId: 'top',
+    inputScore: 6,
+    area: 1920 * 1080,
+    targetSource: 'pointer_lock',
+    documentFocused: true,
+    visibilityState: 'visible',
+    pointerLocked: true,
+  });
+  input._eval = async (expression) => {
+    if (expression.includes('.arm(')) {
+      return {
+        anchorX: 960,
+        anchorY: 540,
+        targetWidth: 1920,
+        targetHeight: 1080,
+        targetSource: 'pointer_lock',
+        targetTag: 'CANVAS',
+      };
+    }
+    if (expression.includes('.begin(')) return true;
+    if (expression.includes('.finish(')) {
+      const sequenceMatch = expression.match(/finish\((\d+)\)/);
+      const sequence = Number(sequenceMatch?.[1] || 0);
+      const requested = overrides.deltaForSequence?.(sequence) || overrides.delta || { x: -642, y: 17 };
+      return overrides.observed || {
+        observed: true,
+        targetObserved: true,
+        observedTrusted: true,
+        observedDeltaX: requested.x,
+        observedDeltaY: requested.y,
+        documentFocused: true,
+        visibilityState: 'visible',
+        pointerLocked: true,
+      };
+    }
+    return true;
+  };
+  return created;
+}
+
 test('atomic drag dispatches move, press, path and release in order', async () => {
   const { input, events } = createInput();
   const result = await input.handleMouseDrag({
@@ -118,18 +165,58 @@ test('input acknowledgements preserve sequence and execution result', () => {
   );
 });
 
-test('relative input uses native CDP movement fields without a page shim', async () => {
-  const { input, events } = createInput();
-  await input.handleMouseMoveRelative({ sequence: 1, dx: -642, dy: 17 }, viewport, 1, 1);
-  const firstMove = events.find((event) => event.method === 'Input.dispatchMouseEvent').params;
-  events.length = 0;
-  await input.handleMouseMoveRelative({ sequence: 2, dx: -642, dy: 17 }, viewport, 1, 1);
-  const secondMove = events.find((event) => event.method === 'Input.dispatchMouseEvent').params;
+test('relative input uses a bounded alternating anchor and verified shim delta', async () => {
+  const { input, events } = createRelativeInput();
+  for (let sequence = 1; sequence <= 100; sequence++) {
+    const result = await input.handleMouseMoveRelative(
+      { sequence, dx: -642, dy: 17 }, viewport, 1, 1,
+    );
+    assert.deepEqual([result.observedDeltaX, result.observedDeltaY], [-642, 17]);
+  }
+  const moves = events.filter((event) => event.method === 'Input.dispatchMouseEvent');
+  assert.equal(moves.length, 100);
+  assert.ok(moves.every((event) => !('movementX' in event.params) && !('movementY' in event.params)));
+  assert.deepEqual(new Set(moves.map((event) => event.params.x)).size, 2);
+  assert.ok(moves.every((event) => event.params.x >= 952 && event.params.x <= 968));
+  assert.ok(moves.every((event) => event.params.y >= 536 && event.params.y <= 544));
+  assert.equal(input.virtualCursor, null);
+});
 
-  assert.deepEqual([firstMove.movementX, firstMove.movementY], [-642, 17]);
-  assert.deepEqual([secondMove.movementX, secondMove.movementY], [-642, 17]);
-  assert.notDeepEqual([firstMove.x, firstMove.y], [secondMove.x, secondMove.y]);
-  assert.ok(firstMove.x >= 0 && firstMove.x <= 1920 && secondMove.x >= 0 && secondMove.x <= 1920);
+test('relative input fails when foreground or target observation is missing', async () => {
+  const foreground = createRelativeInput().input;
+  foreground._foregroundStatus = async () => ({ tabActive: false, windowFocused: true, foreground: false });
+  await assert.rejects(
+    foreground.handleMouseMoveRelative({ sequence: 1, dx: 10, dy: 0 }, viewport, 1, 1),
+    /foreground_required/,
+  );
+
+  const missing = createRelativeInput({
+    delta: { x: 10, y: 0 },
+    observed: { observed: false, targetObserved: false, observedTrusted: false },
+  }).input;
+  await assert.rejects(
+    missing.handleMouseMoveRelative({ sequence: 2, dx: 10, dy: 0 }, viewport, 1, 1),
+    /relative_event_not_observed/,
+  );
+});
+
+test('relative anchors are normalized for top, same-process and OOPIF frames', async () => {
+  const { input } = createInput();
+  assert.deepEqual(
+    await input._dispatchAnchor({ sessionId: null, frameId: 'top' }, { anchorX: 30, anchorY: 40 }),
+    { x: 30, y: 40 },
+  );
+  assert.deepEqual(
+    await input._dispatchAnchor(
+      { sessionId: null, frameId: 'same-process' },
+      { anchorX: 30, anchorY: 40, topOffsetX: 100, topOffsetY: 200 },
+    ),
+    { x: 130, y: 240 },
+  );
+  assert.deepEqual(
+    await input._dispatchAnchor({ sessionId: 'oopif-session', frameId: 'oopif' }, { anchorX: 30, anchorY: 40 }),
+    { x: 30, y: 40 },
+  );
 });
 
 test('duplicate key down is ignored until key up', async () => {

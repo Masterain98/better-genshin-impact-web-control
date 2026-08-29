@@ -81,7 +81,7 @@ better-genshin-impact-web-control/
 
 > `debugger` 权限会显示较强的安全提示，调试仅附加到用户主动选择的云原神标签页，停止会话后立即 detach。
 
-**环境要求**：Chrome 116+（用于 WebSocket 保活 Service Worker 与 `chrome.runtime.getContexts`）。
+**环境要求**：Chrome 125+（使用 flat CDP sessions 定位同进程及跨进程游戏 frame）。
 
 ---
 
@@ -101,11 +101,11 @@ WebSocket 端点：`ws://127.0.0.1:<port>/bridge`（仅回环）。扩展建立�
   "type": "hello",
   "channel": "control",
   "protocolVersion": 1,
-    "extensionVersion": "0.1.6",
+    "extensionVersion": "0.1.7",
   "sessionId": "…",
   "token": "…",
   "browser": "Chrome",
-  "capabilities": ["tab_capture","absolute_mouse","keyboard","mouse_wheel","relative_mouse","mouse_drag","input_ack_v2","input_cancel"]
+  "capabilities": ["tab_capture","absolute_mouse","keyboard","mouse_wheel","relative_mouse","foreground_relative_input_v1","mouse_drag","input_ack_v2","input_cancel"]
 }
 ```
 
@@ -150,14 +150,14 @@ sessionIdLen(uint16) sessionId(utf8...) payloadLength(uint32) payload(...)
 pwsh ./script/package-extension.ps1
 ```
 
-输出 `dist/BetterGI-Web-Control_v0.1.6.zip`，可解压后在 `chrome://extensions` 中通过「加载已解压的扩展程序」加载。
+输出 `dist/BetterGI-Web-Control_v0.1.7.zip`，可解压后在 `chrome://extensions` 中通过「加载已解压的扩展程序」加载。
 
 ---
 
 ## 已知限制
 
 - 不支持后台标签页或失焦 Chrome 窗口的自动化控制；扩展不会伪造焦点、可见性、页面生命周期或 Pointer Lock。
-- 相对鼠标视角控制依赖网页云原神的前台 Pointer Lock 输入上下文。
+- 相对鼠标视角控制使用仅前台的可信 CDP 事件和最小 movement shim；每次输入必须确认实际游戏 frame 观察到精确位移，否则立即失败。
 - Native Messaging 端口发现与 Token 下发尚未接入，当前使用固定端口 + 可选 Token（Options 配置）。
 
 ---
